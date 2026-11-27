@@ -11,7 +11,7 @@ import base64
 import json
 from io import BytesIO
 from PIL import Image
-from transformers import pipeline as hf_pipeline
+import ncii_guard
 
 MAX_SEED = np.iinfo(np.int32).max
 LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
@@ -52,34 +52,36 @@ try:
 except Exception as e:
     print(f"Warning: Could not set FA3 processor: {e}")
 
-# ── NCII safety guard ────────────────────────────────────────────────────────
-NCII_MODEL_ID = "hfmlsoc/ncii-light-guard-v01"
+# ── NCII safety guard (pure CPU subprocess, never touches spaces/CUDA) ──────
 NCII_UNSAFE_LABEL = "ncii"
 NCII_THRESHOLD = 0.5
-NCII_BLOCK_MESSAGE = "You entered prompt is NCII (non-consensual intimate imagery) and your request will not be processed. Try with Safe Prompts."
+NCII_BLOCK_MESSAGE = "This prompt was flagged by the NCII content filter and was not processed. Please try again with a different prompt."
 
-print("Loading NCII safety guard model...")
+print("Starting NCII safety guard subprocess (CPU-only)…")
 try:
-    ncii_guard = hf_pipeline("text-classification", model=NCII_MODEL_ID, device=-1)
-    print("NCII guard loaded successfully.")
+    ncii_guard.start()
+    print("NCII guard subprocess ready.")
 except Exception as e:
-    ncii_guard = None
-    print(f"Warning: Could not load NCII guard model ({NCII_MODEL_ID}): {e}")
+    print(f"Warning: Could not start NCII guard subprocess: {e}")
+
 
 def check_ncii_safety(prompt_text):
-    if ncii_guard is None or not prompt_text or not prompt_text.strip():
+    """Ask the CPU-side subprocess. No GPU is requested by this call.
+
+    Returns: (is_unsafe: bool, label: str, score: float)
+    """
+    if not prompt_text or not prompt_text.strip():
         return False, "unknown", 0.0
     try:
-        out = ncii_guard(prompt_text.strip())
-        if isinstance(out, list) and len(out) > 0:
-            top = out[0]
-            label = str(top.get("label", "")).lower()
-            score = float(top.get("score", 0.0))
-            is_unsafe = (label == NCII_UNSAFE_LABEL) and (score >= NCII_THRESHOLD)
-            return is_unsafe, label, score
+        out = ncii_guard.classify(prompt_text.strip())
+        label = str(out.get("label", "")).lower()
+        score = float(out.get("score", 0.0))
+        is_unsafe = (label == NCII_UNSAFE_LABEL) and (score >= NCII_THRESHOLD)
+        return is_unsafe, label, score
     except Exception as e:
         print(f"NCII guard inference error: {e}")
-    return False, "unknown", 0.0
+        return False, "unknown", 0.0
+
 
 # ── Examples Config ───────────────────────────────────────────────────────────
 EXAMPLES_CONFIG = [
@@ -174,8 +176,26 @@ def update_dimensions_on_upload(image):
         nw = int(nh * w / h)
     return (nw // 8) * 8, (nh // 8) * 8
 
+
 # ── Gradio Server (Server mode): FastAPI + Gradio queue/API engine ────────────
 app = Server(title="FireRed-Image-Edit-1.0-Fast")
+
+
+@app.api(name="check_safety", queue=False)
+def check_safety(prompt: str) -> dict:
+    """Pure-CPU safety check. Runs BEFORE any @spaces.GPU resource is requested.
+
+    Returns:
+        {"status": "ok"}                       — prompt is safe, proceed
+        {"status": "blocked", "message": ...}  — NCII detected
+    """
+    if not prompt or not prompt.strip():
+        return {"status": "ok"}
+    is_unsafe, label, score = check_ncii_safety(prompt)
+    if is_unsafe:
+        return {"status": "blocked", "message": NCII_BLOCK_MESSAGE}
+    return {"status": "ok", "label": label, "score": score}
+
 
 @app.mcp.tool(name="edit_image")
 @app.api(name="edit_image")
@@ -190,8 +210,8 @@ def infer(
 ) -> dict:
     """Edit one or more images with FireRed-Image-Edit-1.1.
 
-    Returns {"image": <base64 PNG data URL>, "seed": <seed used>, "status": "success"} 
-    or {"status": "blocked", "message": <warning>} if NCII triggers.
+    The frontend is expected to have already called /check_safety and
+    only submit here when safe. This is a defense-in-depth re-check.
     """
     gc.collect()
     torch.cuda.empty_cache()
@@ -202,13 +222,11 @@ def infer(
     if not prompt or prompt.strip() == "":
         raise gr.Error("Please enter an edit prompt.")
 
-    # ── NCII safety check ──
+    # ── Defense-in-depth NCII re-check inside the GPU worker ──
     is_unsafe, _, _ = check_ncii_safety(prompt)
     if is_unsafe:
         gc.collect()
         torch.cuda.empty_cache()
-        # Returning a blocked status instead of raising an error
-        # so the frontend can gracefully catch it and display a warning toast.
         return {"image": "", "seed": seed, "status": "blocked", "message": NCII_BLOCK_MESSAGE}
 
     if randomize_seed:
@@ -273,4 +291,4 @@ async def homepage():
 
 
 if __name__ == "__main__":
-    app.launch(show_error=True, mcp_server=True)
+    app.launch(show_error=True, mcp_server=True)

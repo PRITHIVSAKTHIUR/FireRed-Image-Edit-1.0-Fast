@@ -2,13 +2,13 @@
 
 FireRed-Image-Edit-1.0-Fast is an experimental, high-performance image editing and style-transfer platform built on top of the `FireRedTeam/FireRed-Image-Edit-1.1` pipeline. The application integrates an optimized transformer architecture (`prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V19`) alongside Flash Attention 3 (`QwenDoubleStreamAttnProcessorFA3`) to execute complex single- and multi-image edit instructions in a rapid 4-step sampling window.
 
-To ensure responsible usage, the pipeline incorporates an integrated NCII (Non-Consensual Intimate Imagery) safety guard model (`hfmlsoc/ncii-light-guard-v01`). The application is served via a single-page web app built with a FastAPI backend server (`gradio.Server`) and a dark red-themed frontend interface featuring a dual-view canvas, A/B comparison slider, history filmstrip, and interactive prompt suggestions.
+To ensure responsible usage, the pipeline incorporates an NCII (Non-Consensual Intimate Imagery) safety guard model (`hfmlsoc/ncii-guard-v02`) that runs in an isolated CPU subprocess. A `/check_safety` pre-flight screens every prompt before any GPU work is queued, and the GPU worker re-checks it as defense in depth. The application is served via a single-page web app built with a FastAPI backend server (`gradio.Server`) and a dark red-themed frontend interface featuring a dual-view canvas, A/B comparison slider, history filmstrip, and interactive prompt suggestions.
 
 <img width="1919" height="927" alt="image (2)" src="https://github.com/user-attachments/assets/19d7d186-4f99-457b-a336-81b8f0ad28be" />
 
 ### **Key Features**
 
-* **NCII Safety Guard Integration:** Evaluates input prompts against a specialized classification guard model (`hfmlsoc/ncii-light-guard-v01`) to detect and block non-consensual intimate imagery requests before execution.
+* **NCII Safety Guard Integration:** Screens input prompts with [`hfmlsoc/ncii-guard-v02`](https://huggingface.co/hfmlsoc/ncii-guard-v02) running in an isolated CPU-only subprocess, and blocks unsafe requests through a `/check_safety` pre-flight before any GPU resource is queued.
 * **Flash Attention 3 (FA3) Acceleration:** Hooks natively into the `QwenDoubleStreamAttnProcessorFA3` processor layer to accelerate cross-attention inference phases while reducing active GPU memory consumption.
 * **Multi-Image Reference Manipulation:** Supports uploading multiple reference images to guide edits—such as swapping clothing or accessory items from a reference image onto a target subject while preserving facial identity and background context.
 * **Studio SPA Interface:** An interactive single-page application built with modern vanilla web components—featuring an A/B image comparison slider, history filmstrip, quick prompt chips, and drag-and-drop file support.
@@ -37,6 +37,7 @@ To ensure responsible usage, the pipeline incorporates an integrated NCII (Non-C
 ├── app.py
 ├── index.html
 ├── LICENSE.txt
+├── ncii_guard.py
 ├── pre-requirements.txt
 ├── pyproject.toml
 ├── README.md
@@ -48,9 +49,9 @@ To ensure responsible usage, the pipeline incorporates an integrated NCII (Non-C
 
 To set up the FireRed-Image-Edit-1.0-Fast environment locally, configure your system according to the specifications below. A modern CUDA-enabled GPU is required.
 
-* **Python Version:** Minimum Python **3.12** is required; Python **3.12** or **3.14** is recommended.
+* **Python Version:** Python **3.14** or newer is required (`requires-python = ">=3.14"`).
 * **PyTorch Version:** `torch==2.11.0` or above is required for best compatibility.
-* **CUDA Version:** CUDA **13.0** is recommended (`--extra-index-url [https://download.pytorch.org/whl/cu130](https://download.pytorch.org/whl/cu130)`), matching the environment used on the live Hugging Face demo.
+* **CUDA Version:** CUDA **13.0** is recommended (`--extra-index-url https://download.pytorch.org/whl/cu130`), matching the environment used on the live Hugging Face demo.
 
 #### **Running with `uv` (Recommended)**
 
@@ -86,7 +87,7 @@ uv run app.py
 Upgrade your local package manager:
 
 ```bash
-pip install pip>=26.1.2
+pip install "pip>=26.2.1"
 ```
 
 **2. Install Core Dependencies**
@@ -107,12 +108,22 @@ transformers==5.14.1
 accelerate==1.14.0
 diffusers==0.39.0
 peft==0.19.1
-gradio==6.22.0
+gradio==6.30.0
 av==17.1.0
-spaces==0.51.1
+spaces>=0.51.3
 huggingface-hub==1.24.0
-kernels==0.16.0
+kernels>=0.16.0
 ```
+
+### **Safety Guard**
+
+Prompt safety is enforced in two stages so that unsafe requests never consume GPU time:
+
+* **Isolated CPU classifier:** [`ncii_guard.py`](ncii_guard.py) hosts the `hfmlsoc/ncii-guard-v02` text classifier in a plain subprocess. The child interpreter never imports `spaces` or touches CUDA, which keeps the GPU worker's initialization state intact. The parent talks to it over stdin/stdout using one JSON object per line.
+* **Pre-flight endpoint:** `/check_safety` (`queue=False`) evaluates the prompt on CPU and returns `{"status": "ok"}` or `{"status": "blocked", "message": ...}`. The frontend calls it before `/edit_image`, so a blocked prompt never enters the GPU queue.
+* **Defense-in-depth re-check:** `edit_image` re-runs the same check inside the GPU worker and returns a blocked payload without running inference.
+* **Threshold:** a prompt is blocked when the classifier label is `ncii` with a score of at least `0.5`.
+* **Fail-open:** if the guard subprocess is unavailable, requests proceed normally so the Space stays usable.
 
 ### **Usage**
 
@@ -120,7 +131,7 @@ Once the web server initializes, open your browser to the local address output i
 
 1. **Upload Asset:** Drag and drop an image into the main canvas workspace, paste an image from your clipboard, or click the upload icon in the left rail.
 2. **Refine Instructions:** Type your instructions inside the prompt field, or click one of the **Quick Prompts** chips to instantly fill it. Press ⌘/Ctrl + Enter or click **Edit Image**.
-3. **Safety Guard Processing:** Prompts are automatically evaluated by the NCII safety guard model prior to image generation. If a prompt triggers the safety threshold, the request is safely blocked with a warning notification.
+3. **Safety Guard Processing:** Before anything is queued, the prompt is screened on CPU by the NCII safety guard. Unsafe prompts are blocked immediately with a warning notification; safe prompts then proceed to the GPU worker, which performs a final re-check.
 4. **Compare & Chain:** Use the **Compare** tool on the left rail to view an A/B slider of the before and after states. Click **Use as Input** to chain multiple edits sequentially.
 
 ### **Links and Source**
